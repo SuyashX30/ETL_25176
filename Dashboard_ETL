@@ -1,0 +1,279 @@
+import os
+import io
+import pandas as pd
+import psycopg2
+import streamlit as st
+import plotly.express as px
+import numpy as np
+
+# --- Configuration ---
+# Use environment variables for database credentials, with defaults for local testing.
+DB_HOST = os.getenv('DB_HOST', 'localhost')
+DB_NAME = os.getenv('DB_NAME', 'ETL')
+DB_USER = os.getenv('DB_USER', 'postgres')
+DB_PASSWORD = os.getenv('DB_PASSWORD', 'Suy23')
+
+# --- Helper Functions ---
+
+def add_custom_css():
+    """
+    Injects custom CSS for a clean, modern UI.
+    """
+    st.markdown("""
+    <style>
+    .reportview-container {
+        background: #f0f2f6;
+    }
+    .main-header {
+        font-size: 2.5em;
+        text-align: center;
+        color: #1a1a1a;
+        margin-top: 0;
+        margin-bottom: 20px;
+    }
+    .stHeader {
+        background-color: #f0f2f6;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        padding: 10px;
+        margin-bottom: 20px;
+    }
+    .stPlotlyChart, .stDataFrame, .stTable {
+        box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+        border-radius: 10px;
+        overflow: hidden;
+        margin-bottom: 20px;
+        background: white;
+    }
+    .sidebar .sidebar-content {
+        background-color: #e6e6e6;
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+@st.cache_data
+def load_data():
+    """
+    Connects to the PostgreSQL database, reads the data, and caches it.
+    Returns the DataFrame and a success/error message.
+    """
+    try:
+        conn = psycopg2.connect(
+            host=DB_HOST,
+            database=DB_NAME,
+            user=DB_USER,
+            password=DB_PASSWORD
+        )
+        st.success("Database connection successful!")
+        
+        # Read data from the nonfarm_payrolls table
+        df = pd.read_sql("SELECT * FROM nonfarm_payrolls", conn)
+        conn.close()
+        
+        # Convert date column to datetime for proper handling
+        df['date'] = pd.to_datetime(df['date'])
+        
+        return df, None
+    except Exception as e:
+        return None, f"Database connection failed. Please check your credentials and database status. Error: {e}"
+
+# --- OLAP Analysis Functions ---
+
+def create_slicing_charts(df):
+    """
+    Performs Slicing operations and creates visualizations.
+    """
+    st.header("Slicing Analysis")
+
+    st.subheader("1. Average Total Payroll Employment by Calendar Year")
+    
+    min_year = int(df['date'].dt.year.min())
+    max_year = int(df['date'].dt.year.max())
+    
+    year_range = st.slider(
+        "Select Year Range:",
+        min_value=min_year,
+        max_value=max_year,
+        value=(min_year, max_year)
+    )
+
+    # Filter for the specified date range from the slider
+    slice_df_q1 = df[(df['date'].dt.year >= year_range[0]) & (df['date'].dt.year <= year_range[1])]
+    annual_avg_payroll = slice_df_q1.groupby(slice_df_q1['date'].dt.year)['total_nonfarm'].mean().reset_index()
+    annual_avg_payroll.columns = ['year', 'avg_payroll']
+    
+    fig1 = px.bar(annual_avg_payroll, x='year', y='avg_payroll', 
+                 title=f'Average Annual Non-Farm Payrolls ({year_range[0]}-{year_range[1]})',
+                 labels={'year': 'Year', 'avg_payroll': 'Average Payrolls (in thousands)'})
+    fig1.update_traces(marker_color='#4682B4')
+    st.plotly_chart(fig1)
+    
+    overall_avg = annual_avg_payroll['avg_payroll'].mean()
+    st.metric("Average Payrolls for Selected Range", f"{overall_avg:,.2f}k")
+    st.dataframe(annual_avg_payroll)
+
+    st.subheader("2. Monthly Employment: Mar-Dec 2020 vs. Mar-Dec 2019")
+    
+    # Slicing the data for the two specific time periods
+    slice_df_q2 = df[((df['date'].dt.year == 2020) & (df['date'].dt.month.isin(range(3, 13)))) |
+                     ((df['date'].dt.year == 2019) & (df['date'].dt.month.isin(range(3, 13))))]
+    
+    fig2 = px.line(slice_df_q2, x='date', y='total_nonfarm', color=slice_df_q2['date'].dt.year,
+                   title='Monthly Payrolls: 2020 vs. 2019',
+                   labels={'date': 'Date', 'total_nonfarm': 'Total Payrolls (in thousands)', 'color': 'Year'})
+    st.plotly_chart(fig2)
+    st.dataframe(slice_df_q2.set_index('date').sort_index())
+
+def create_dicing_charts(df):
+    """
+    Performs Dicing operations and creates visualizations.
+    """
+    st.header("Dicing Analysis")
+
+    st.subheader("1. Months with >2% Drop & Time to Prior Peak")
+    
+    drops_df = df[df['mom_change_pct'] < -2].copy()
+    
+    if not drops_df.empty:
+        recovery_data = []
+        for index, row in drops_df.iterrows():
+            drop_date = row['date']
+            prior_peak = df[(df['date'] < drop_date)]['total_nonfarm'].max()
+            
+            # Find when the value returns to the prior peak
+            recovery_months = 0
+            for i in range(index + 1, len(df)):
+                recovery_months += 1
+                if df.loc[i, 'total_nonfarm'] >= prior_peak:
+                    recovery_data.append({
+                        'Drop Month': drop_date.strftime('%Y-%m'),
+                        'Prior Peak Value': prior_peak,
+                        'Months to Recover': recovery_months,
+                    })
+                    break
+    
+        recovery_df = pd.DataFrame(recovery_data)
+        st.markdown("Months with >2% drop and time to return to a prior peak:")
+        st.dataframe(recovery_df)
+    else:
+        st.info("No months with a drop greater than 2% were found in the dataset.")
+
+    st.subheader("2. Consistently Highest Growth Month in Q4")
+
+    # Filter data for Q4 (October, November, December)
+    q4_df = df[df['date'].dt.month.isin([10, 11, 12])]
+    
+    # Calculate average percentage growth for each month in Q4
+    avg_q4_growth = q4_df.groupby(q4_df['date'].dt.month)['mom_change_pct'].mean().reset_index()
+    avg_q4_growth['month_name'] = avg_q4_growth['date'].map({10: 'October', 11: 'November', 12: 'December'})
+    
+    fig3 = px.bar(avg_q4_growth, x='month_name', y='mom_change_pct', 
+                 title='Average Q4 Monthly Payroll Growth',
+                 labels={'month_name': 'Month', 'mom_change_pct': 'Average % Change'})
+    fig3.update_traces(marker_color=['#1f77b4', '#ff7f0e', '#2ca02c']) # Custom colors for months
+    st.plotly_chart(fig3)
+    st.dataframe(avg_q4_growth)
+
+def create_rollup_charts(df):
+    """
+    Performs Roll-up operations and creates visualizations.
+    """
+    st.header("Roll-up Analysis")
+
+    st.subheader("1. Quarterly and Annual Payroll Growth Rates")
+    
+    # Roll-up to Quarterly Data
+    quarterly_df = df.set_index('date').resample('QS').first().dropna().reset_index()
+    quarterly_df['q_o_q_growth'] = quarterly_df['total_nonfarm'].pct_change() * 100
+    quarterly_df['quarter_year'] = quarterly_df['date'].dt.to_period('Q').astype(str)
+    
+    # Roll-up to Annual Data
+    annual_df = df.set_index('date').resample('AS').first().dropna().reset_index()
+    annual_df['y_o_y_growth'] = annual_df['total_nonfarm'].pct_change() * 100
+    
+    fig4 = px.line(quarterly_df, x='quarter_year', y='q_o_q_growth', 
+                   title='Quarter-over-Quarter Growth Rate',
+                   labels={'quarter_year': 'Quarter', 'q_o_q_growth': 'Quarterly % Change'})
+    st.plotly_chart(fig4)
+    
+    fig5 = px.line(annual_df, x='date', y='y_o_y_growth', 
+                   title='Year-over-Year Growth Rate',
+                   labels={'date': 'Year', 'y_o_y_growth': 'Annual % Change'})
+    st.plotly_chart(fig5)
+    st.markdown("### Quarterly & Annual Aggregates")
+    st.dataframe(quarterly_df[['quarter_year', 'total_nonfarm', 'q_o_q_growth']].dropna())
+    st.dataframe(annual_df[['date', 'total_nonfarm', 'y_o_y_growth']].dropna())
+
+    st.subheader("2. Average Employment in the 2010s vs. 2000s")
+    
+    decade_df = df.copy()
+    decade_df['decade'] = (decade_df['date'].dt.year // 10) * 10
+    decade_avg = decade_df[decade_df['decade'].isin([2000, 2010])].groupby('decade')['total_nonfarm'].mean().reset_index()
+    
+    fig6 = px.bar(decade_avg, x='decade', y='total_nonfarm', 
+                 title='Average Payrolls by Decade',
+                 labels={'decade': 'Decade', 'total_nonfarm': 'Average Payrolls (in thousands)'})
+    fig6.update_traces(marker_color=['#1f77b4', '#ff7f0e'])
+    st.plotly_chart(fig6)
+    st.dataframe(decade_avg)
+
+
+def create_drilldown_charts(df):
+    """
+    Performs Drill-down operations and creates visualizations.
+    """
+    st.header("Drill-Down Analysis")
+
+    st.subheader("1. Months Contributing to the Highest Annual Gain")
+
+    annual_gain = df.groupby(df['date'].dt.year)['total_nonfarm'].last() - df.groupby(df['date'].dt.year)['total_nonfarm'].first()
+    max_gain_year = annual_gain.idxmax()
+    
+    drilldown_df_q1 = df[df['date'].dt.year == max_gain_year]
+    
+    fig7 = px.bar(drilldown_df_q1, x=drilldown_df_q1['date'].dt.strftime('%B'), y='mom_change_abs',
+                 title=f'Monthly Contributions to Payrolls in {max_gain_year}',
+                 labels={'x': 'Month', 'mom_change_abs': 'Month-over-Month Change (in thousands)'})
+    fig7.update_layout(xaxis={'categoryorder':'array', 'categoryarray': ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']})
+    st.plotly_chart(fig7)
+    st.dataframe(drilldown_df_q1[['date', 'mom_change_abs']])
+
+    st.subheader("2. Month with the Sharpest Drop")
+    
+    sharpest_drop = df.loc[df['mom_change_pct'].idxmin()]
+    
+    st.warning(f"The month with the sharpest month-over-month drop was **{sharpest_drop['date'].strftime('%B %Y')}**, with a **{sharpest_drop['mom_change_pct']:.2f}%** decrease in payrolls.")
+    st.info("The dataset provides monthly, not weekly, data. Therefore, a more detailed breakdown of this drop (e.g., weekly) is not possible with the current data source.")
+
+# --- Main Application Logic ---
+
+def main():
+    """
+    Main function to run the Streamlit app.
+    """
+    add_custom_css()
+    
+    st.title("U.S. Non-Farm Payrolls BI Dashboard", anchor=False)
+    
+    df, error = load_data()
+
+    if error:
+        st.error(error)
+        st.stop()
+    
+    st.sidebar.header("OLAP Operations")
+    analysis_type = st.sidebar.radio(
+        "Select an Analysis Type:",
+        ["Slicing", "Dicing", "Roll-up", "Drill-Down"]
+    )
+    
+    if analysis_type == "Slicing":
+        create_slicing_charts(df)
+    elif analysis_type == "Dicing":
+        create_dicing_charts(df)
+    elif analysis_type == "Roll-up":
+        create_rollup_charts(df)
+    elif analysis_type == "Drill-Down":
+        create_drilldown_charts(df)
+
+if __name__ == "__main__":
+    main()
