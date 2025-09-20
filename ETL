@@ -1,0 +1,143 @@
+import os
+import io
+import pandas as pd
+import psycopg2
+from fredapi import Fred
+
+# --- Configuration ---
+# It is a best practice to use environment variables for sensitive information.
+# If you cannot set them, you can paste your key below, but this is not recommended for production.
+FRED_API_KEY = os.getenv('FRED_API_KEY')
+# If the environment variable is not set, you can uncomment the line below and replace with your key.
+FRED_API_KEY = "c31fcc8311a00ab5d4e18439f1c58c17"
+
+DB_HOST = os.getenv('DB_HOST', 'localhost')
+DB_NAME = os.getenv('DB_NAME', 'ETL')
+DB_USER = os.getenv('DB_USER', 'postgres')
+DB_PASSWORD = os.getenv('DB_PASSWORD', 'Suy23')
+
+def get_data_from_fred(api_key: str, series_id: str) -> pd.Series:
+    """
+    Extracts a series from the FRED API.
+    
+    Args:
+        api_key (str): Your FRED API key.
+        series_id (str): The ID of the data series to retrieve.
+    
+    Returns:
+        pd.Series: A pandas Series containing the retrieved data.
+    """
+    try:
+        fred = Fred(api_key=api_key)
+        print(f"Extracting data for series '{series_id}'...")
+        data = fred.get_series(series_id)
+        if data is None or data.empty:
+            raise ValueError(f"No data returned for series '{series_id}'.")
+        print("Data extraction complete.")
+        return data
+    except Exception as e:
+        print(f"Error during FRED API data extraction: {e}")
+        return None
+
+def transform_data(series: pd.Series) -> pd.DataFrame:
+    """
+    Transforms the raw data by calculating month-over-month changes.
+    
+    Args:
+        series (pd.Series): The pandas Series with raw data.
+    
+    Returns:
+        pd.DataFrame: A DataFrame with the original data and change calculations,
+                      with rows containing NaN values dropped.
+    """
+    print("Beginning data transformation...")
+    # Convert series to DataFrame
+    df = series.to_frame(name='total_nonfarm')
+    
+    # Reset index to make 'date' a column
+    df = df.reset_index().rename(columns={'index': 'date'})
+    
+    # Calculate month-over-month absolute change
+    df['mom_change_abs'] = df['total_nonfarm'].diff()
+    
+    # Calculate month-over-month percentage change
+    df['mom_change_pct'] = df['total_nonfarm'].pct_change() * 100
+    
+    # Drop any rows with missing values (the first row will have NaNs from diff/pct_change)
+    df = df.dropna().reset_index(drop=True)
+    
+    print("Data transformation complete.")
+    print("Transformed data sample:")
+    print(df.head())
+    
+    return df
+
+def load_data_to_postgres(df: pd.DataFrame, db_params: dict, table_name: str):
+    """
+    Loads a pandas DataFrame into a PostgreSQL table.
+    
+    Args:
+        df (pd.DataFrame): The DataFrame to load.
+        db_params (dict): A dictionary of PostgreSQL connection parameters.
+        table_name (str): The name of the table to load data into.
+    """
+    conn = None
+    try:
+        print("Connecting to the PostgreSQL database...")
+        conn = psycopg2.connect(**db_params)
+        cursor = conn.cursor()
+        
+        # SQL statement to create the table if it doesn't exist
+        create_table_sql = f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            date DATE PRIMARY KEY,
+            total_nonfarm NUMERIC,
+            mom_change_abs NUMERIC,
+            mom_change_pct NUMERIC
+        );
+        """
+        cursor.execute(create_table_sql)
+        conn.commit()
+        print(f"Table '{table_name}' is ready.")
+        
+        # Prepare data for copy_from
+        buffer = io.StringIO()
+        # Ensure the date format is correct for the database
+        df['date'] = df['date'].dt.strftime('%Y-%m-%d')
+        df.to_csv(buffer, index=False, header=False, sep='\t')
+        buffer.seek(0)
+        
+        print(f"Loading data into '{table_name}' table...")
+        # Use copy_from for efficient bulk loading
+        cursor.copy_from(buffer, table_name, sep='\t', columns=df.columns)
+        
+        conn.commit()
+        print(f"Successfully loaded {len(df)} rows into '{table_name}'.")
+
+    except (Exception, psycopg2.Error) as error:
+        print(f"Error while connecting to or loading data into PostgreSQL: {error}")
+    finally:
+        if conn:
+            cursor.close()
+            conn.close()
+            print("PostgreSQL connection closed.")
+
+if __name__ == "__main__":
+    if not FRED_API_KEY:
+        print("Error: FRED_API_KEY environment variable not set. Please paste your key directly into the script or set the environment variable.")
+    else:
+        # Step 1: Extract
+        nonfarm_payrolls_series = get_data_from_fred(FRED_API_KEY, 'PAYEMS')
+        
+        if nonfarm_payrolls_series is not None:
+            # Step 2: Transform
+            transformed_df = transform_data(nonfarm_payrolls_series)
+            
+            # Step 3: Load
+            db_params = {
+                "host": DB_HOST,
+                "database": DB_NAME,
+                "user": DB_USER,
+                "password": DB_PASSWORD
+            }
+            load_data_to_postgres(transformed_df, db_params, 'nonfarm_payrolls')
